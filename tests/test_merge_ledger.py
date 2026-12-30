@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -113,3 +114,83 @@ def test_empty_result_is_distinct_from_error(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "2024-01-01T00:00:00Z" in out
     assert out.count("None found.") == 2
+
+
+def test_summary_orders_pending_work_and_measures_only_merged_prs():
+    merged = [
+        {**pr(i, "team/a", f"2024-01-03T00:0{i}:00Z"), "created_at": "2024-01-02T23:59:00Z"}
+        for i in (1, 2)
+    ]
+    opened = [
+        {**pr(4, "team/a", None), "created_at": "2024-02-10T00:00:00Z"},
+        pr(5, "team/b", None),
+        {**pr(6, "team/b", None), "created_at": "2024-02-20T00:00:00Z"},
+        pr(7, "User/own", None),
+    ]
+    data = ledger.report(
+        "User", START, END, lambda q, _: page(*opened) if "is:open" in q else page(*merged)
+    )
+    summary = ledger.summarize(data)
+    oldest, newest = summary["repositories"]
+    assert oldest == {
+        "repository": "team/b",
+        "merged": 0,
+        "median_merge_seconds": None,
+        "open": 2,
+        "oldest_open_at": "2022-05-01T00:00:00Z",
+        "oldest_open_url": "https://github.com/team/b/pull/5",
+    }
+    assert newest["median_merge_seconds"] == 150
+    assert newest["merged"] == 2
+    assert newest["open"] == 1
+    assert summary["since"] == data["since"]
+    assert "merged" not in summary and "open" not in summary
+    assert len(data["open"]) == 3
+    md = ledger.markdown(summary)
+    assert "[2022-05-01](https://github.com/team/b/pull/5)" in md
+    assert "team/a | 2 | 2m 30s | 1 |" in md
+
+
+def test_summary_merged_only_omits_open_fields_and_search(monkeypatch, capsys):
+    def fetch(query, number, **kwargs):
+        assert "is:merged" in query
+        return page(pr())
+
+    monkeypatch.setattr(ledger, "github", fetch)
+    assert ledger.main(["user", "--summary", "--merged-only", "--since", "2023-01-01"]) == 0
+    md = capsys.readouterr().out
+    assert "someone/project" in md and "Open" not in md
+    assert ledger.main(["user", "--summary", "--merged-only", "--json"]) == 0
+    repo = json.loads(capsys.readouterr().out)["repositories"][0]
+    assert "open" not in repo and "oldest_open_url" not in repo
+
+
+def test_summary_empty_and_no_pending_reviews():
+    data = ledger.report("user", START, END, lambda *_: page())
+    assert "None found." in ledger.markdown(ledger.summarize(data))
+    data = ledger.report("user", START, END, lambda q, _: page() if "is:open" in q else page(pr()))
+    row = ledger.summarize(data)["repositories"][0]
+    assert row["open"] == 0
+    assert row["oldest_open_at"] is None and row["oldest_open_url"] is None
+
+
+def test_search_snapshots_cannot_count_a_pr_twice():
+    with pytest.raises(ledger.ReportError, match="both merged and open"):
+        ledger.report(
+            "user", START, END, lambda q, _: page(pr(merged=None) if "is:open" in q else pr())
+        )
+
+
+def test_summary_rejects_negative_time_to_merge():
+    row = {**pr(), "created_at": "2024-01-04T00:00:00Z"}
+    report = ledger.report("user", START, END, lambda *_: page(row), merged_only=True)
+    with pytest.raises(ledger.ReportError, match="before"):
+        ledger.summarize(report)
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [(None, "—"), (0, "0s"), (59.5, "1m 0s"), (3900, "1h 5m"), (90000, "1d 1h")],
+)
+def test_duration(seconds, expected):
+    assert ledger.duration(seconds) == expected

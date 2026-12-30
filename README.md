@@ -7,12 +7,13 @@ separate sections. Repositories under the author's own username are excluded.
 ## Install and run
 
 Use Python 3.10 or later in a virtual environment. Install the
-[0.1.0 release](https://github.com/jamalstingray/merge-ledger/releases/tag/v0.1.0)
+[0.2.0 release](https://github.com/jamalstingray/merge-ledger/releases/tag/v0.2.0)
 and replace `octocat` with the GitHub username you want to look up.
 
 ```sh
-python -m pip install https://github.com/jamalstingray/merge-ledger/releases/download/v0.1.0/merge_ledger-0.1.0-py3-none-any.whl
+python -m pip install https://github.com/jamalstingray/merge-ledger/releases/download/v0.2.0/merge_ledger-0.2.0-py3-none-any.whl
 merge-ledger octocat
+merge-ledger octocat --summary
 merge-ledger octocat --since 2026-01-01 --exclude-owner my-org --merged-only
 merge-ledger octocat --json > contributions.json
 ```
@@ -41,6 +42,26 @@ Excluded owners: alex
 - 2026-11-28 [team/tool#67](https://github.com/team/tool/pull/67) Test path handling
 ```
 
+## Review a repository at a time
+
+Run `merge-ledger octocat --summary` to see which pull requests have been open
+the longest. Each date links to the oldest open PR in that repository.
+
+| Repository | Merged | Median time to merge | Open | Oldest open (UTC) |
+| --- | --- | --- | --- | --- |
+| team/tool | 1 | 2d 3h | 1 | 2026-11-28 |
+| team/library | 0 | — | 1 | 2026-11-30 |
+
+These example numbers describe one author's contributions. The median measures
+elapsed time from opening to merging for that author's merged PRs in the window.
+It includes time spent in draft and waiting for changes. It cannot predict how
+quickly maintainers will respond. A dash means no data.
+
+Add `--merged-only` to omit the two open columns. With `--summary --json`, the
+`repositories` array includes counts, `median_merge_seconds` and, when requested,
+`oldest_open_at` and `oldest_open_url`. Missing durations and dates are null.
+The summary uses the same queries as a detailed report.
+
 ## What counts
 
 - The default window runs from the same UTC time one calendar year ago through
@@ -52,7 +73,7 @@ Excluded owners: alex
 - GitHub account names are compared case-insensitively. Add `--exclude-owner` for
   each organization or other account you control. GitHub search cannot infer your
   role in a project. The tool does not evaluate contribution quality or program eligibility.
-- `--json` returns the window, excluded owners and arrays of pull requests with their
+- Without `--summary`, `--json` returns the window, excluded owners and arrays of pull requests with their
   original titles, dates, repository names, numbers and links.
 
 ## Reliability and privacy

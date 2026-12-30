@@ -11,8 +11,10 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import defaultdict
 from collections.abc import Callable
 from datetime import date, datetime, timezone
+from statistics import median
 
 SEARCH = "https://api.github.com/search/issues"
 Fetch = Callable[[str, int], dict]
@@ -137,7 +139,79 @@ def report(
     }
     if not merged_only:
         result["open"] = external(active, is_merged=False)
+        merged_urls = {pr["url"] for pr in result["merged"]}
+        if any(pr["url"] in merged_urls for pr in result["open"]):
+            raise ReportError("A pull request appears as both merged and open. Retry the report.")
     return result
+
+
+def summarize(data: dict) -> dict:
+    """Group a complete report without fetching each pull request again."""
+    durations = defaultdict(list)
+    pending = defaultdict(list)
+    for pr in data["merged"]:
+        opened = datetime.fromisoformat(pr["created_at"].replace("Z", "+00:00"))
+        merged = datetime.fromisoformat(pr["merged_at"].replace("Z", "+00:00"))
+        if merged < opened:
+            raise ReportError("GitHub returned a merge time before the pull request was opened.")
+        durations[pr["repository"]].append((merged - opened).total_seconds())
+    for pr in data.get("open", []):
+        pending[pr["repository"]].append(pr)
+
+    rows = []
+    for name in sorted(durations.keys() | pending.keys()):
+        times = durations[name]
+        row = {
+            "repository": name,
+            "merged": len(times),
+            "median_merge_seconds": median(times) if times else None,
+        }
+        if "open" in data:
+            oldest = min(
+                pending[name], key=lambda pr: (pr["created_at"], pr["number"]), default=None
+            )
+            row.update(
+                open=len(pending[name]),
+                oldest_open_at=oldest["created_at"] if oldest else None,
+                oldest_open_url=oldest["url"] if oldest else None,
+            )
+        rows.append(row)
+    if "open" in data:
+        rows.sort(key=lambda row: (row["oldest_open_at"] is None, row["oldest_open_at"]))
+    meta = {key: value for key, value in data.items() if key not in ("merged", "open")}
+    return {**meta, "include_open": "open" in data, "repositories": rows}
+
+
+def duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "—"
+    minutes, seconds_left = divmod(int(seconds + 0.5), 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {seconds_left}s"
+    return f"{seconds_left}s"
+
+
+def summary_table(data: dict) -> list[str]:
+    if not data["repositories"]:
+        return ["None found."]
+    header = ["Repository", "Merged", "Median time to merge"]
+    if data["include_open"]:
+        header += ["Open", "Oldest open (UTC)"]
+    table = [header, ["---"] * len(header)]
+    for row in data["repositories"]:
+        cells = [row["repository"], str(row["merged"]), duration(row["median_merge_seconds"])]
+        if data["include_open"]:
+            date_opened = row["oldest_open_at"]
+            link = f"[{date_opened[:10]}]({row['oldest_open_url']})" if date_opened else "—"
+            cells += [str(row["open"]), link]
+        table.append(cells)
+    return ["| " + " | ".join(cells) + " |" for cells in table]
 
 
 def escape(title: str) -> str:
@@ -147,8 +221,6 @@ def escape(title: str) -> str:
 
 
 def markdown(data: dict) -> str:
-    merged = data["merged"]
-    repos = {pr["repository"] for pr in merged}
     lines = [
         f"# Public pull requests by {data['login']}",
         "",
@@ -156,6 +228,12 @@ def markdown(data: dict) -> str:
         "",
         "Excluded owners: " + ", ".join(data["excluded_owners"]),
         "",
+    ]
+    if "repositories" in data:
+        return "\n".join(lines + summary_table(data))
+    merged = data["merged"]
+    repos = {pr["repository"] for pr in merged}
+    lines += [
         f"## Merged ({len(merged)} across {len(repos)} "
         f"{'repository' if len(repos) == 1 else 'repositories'})",
     ]
@@ -191,6 +269,9 @@ def main(argv: list[str] | None = None) -> int:
         help="omit an additional owner or organization (repeatable)",
     )
     parser.add_argument("--merged-only", action="store_true", help="omit the open PR search")
+    parser.add_argument(
+        "--summary", action="store_true", help="show counts and median time to merge per repository"
+    )
     parser.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     parser.add_argument("--gh", action="store_true", help="use your GitHub CLI session")
     args = parser.parse_args(argv)
@@ -206,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
         data = report(
             args.login, start, end, fetch, exclude=args.exclude_owner, merged_only=args.merged_only
         )
+        if args.summary:
+            data = summarize(data)
     except (ReportError, OSError, subprocess.TimeoutExpired, ValueError, KeyError) as error:
         print(f"merge-ledger: {error}", file=sys.stderr)
         return 1
