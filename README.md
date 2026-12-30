@@ -4,15 +4,22 @@ Turn a GitHub username into a linked record of public pull requests for a releas
 retrospective, portfolio or maintainer report. Merged changes and open reviews get
 separate sections. Repositories under the author's own username are excluded.
 
+## Install and run
+
+Use Python 3.10 or later in a virtual environment. Install the
+[0.1.0 release](https://github.com/jamalstingray/merge-ledger/releases/tag/v0.1.0)
+and replace `octocat` with the GitHub username you want to look up.
+
 ```sh
-python merge_ledger.py octocat
-python merge_ledger.py octocat --since 2026-01-01 --exclude-owner my-org --merged-only
-python merge_ledger.py octocat --json > contributions.json
+python -m pip install https://github.com/jamalstingray/merge-ledger/releases/download/v0.1.0/merge_ledger-0.1.0-py3-none-any.whl
+merge-ledger octocat
+merge-ledger octocat --since 2026-01-01 --exclude-owner my-org --merged-only
+merge-ledger octocat --json > contributions.json
 ```
 
-Requires Python 3.10 or later. No runtime packages, credentials or setup are needed
-for the default public search. To install the `merge-ledger` command, run
-`python -m pip install .` from this checkout.
+The default public search needs no credentials or third-party packages.
+From a checkout, run `python merge_ledger.py octocat` directly or install
+the command with `python -m pip install .`.
 
 ## Example output
 
