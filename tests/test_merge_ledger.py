@@ -290,6 +290,44 @@ def test_closed_search_rejects_inconsistent_results(bad_row):
         ledger.report("user", START, END, fetch, include_closed=True)
 
 
+def test_closure_requires_an_explicit_closed_state():
+    item = closed(3)
+    del item["state"]
+    with pytest.raises(ledger.ReportError, match="state"):
+        ledger.report(
+            "user",
+            START,
+            END,
+            lambda q, _: page(item) if "is:closed" in q else page(),
+            include_closed=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("opened", "ended"),
+    [
+        ({**pr(9, "team/old", None), "id": 71}, {**closed(9, "team/new"), "id": 71}),
+        (pr(9, "team/project", None), closed(9, "Team/Project")),
+        ({**pr(9, merged=None), "id": 71}, closed(9)),
+    ],
+)
+def test_same_pr_across_searches_is_rejected_even_if_its_url_changes(opened, ended):
+    def fetch(query, number):
+        if "is:open" in query:
+            return page(opened)
+        return page(ended) if "is:closed" in query else page()
+
+    with pytest.raises(ledger.ReportError, match="both open and closed"):
+        ledger.report("user", START, END, fetch, include_closed=True)
+
+
+def test_renamed_repo_cannot_disguise_overlapping_pages():
+    first = page(*({**pr(i, "team/old"), "id": i + 100} for i in range(1, 101)), total=101)
+    last = page({**pr(9, "team/new"), "id": 109}, total=101)
+    with pytest.raises(ledger.ReportError, match="overlap"):
+        ledger.search("q", lambda _, n: first if n == 1 else last)
+
+
 def test_reopened_during_search_cannot_appear_in_two_sections(monkeypatch, capsys):
     def fetch(query, number, **kwargs):
         if "is:open" in query:

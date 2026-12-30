@@ -79,8 +79,16 @@ def github(query: str, page: int, *, use_gh: bool = False) -> dict:
         raise
 
 
+def pr_keys(row: dict) -> tuple[str | int, ...]:
+    """The issue ID survives a repository rename. Also check URLs when an ID is absent."""
+    url = row["html_url"].casefold()
+    issue_id = row.get("id")
+    return (url, issue_id) if isinstance(issue_id, int) else (url,)
+
+
 def search(query: str, fetch: Fetch) -> list[dict]:
-    found = {}
+    found = []
+    seen = set()
     total = None
     for page in range(1, 11):
         data = fetch(query, page)
@@ -95,9 +103,13 @@ def search(query: str, fetch: Fetch) -> list[dict]:
         if data["total_count"] != total:
             raise ReportError("Result count changed during pagination. Retry the report.")
         for row in data["items"]:
-            found[row["html_url"]] = row
+            keys = pr_keys(row)
+            if not seen.isdisjoint(keys):
+                raise ReportError("Search results overlap. Retry the report.")
+            seen.update(keys)
+            found.append(row)
         if len(found) == total:
-            return list(found.values())
+            return found
         if len(data["items"]) < 100:
             break
     raise ReportError("Search pages overlapped or ended early. Retry the report.")
@@ -146,19 +158,20 @@ def report(
                 section != "merged" and merged_at is not None
             ):
                 raise ReportError("GitHub returned inconsistent merge data. Retry the report.")
-            if row.get("state", expected_state) != expected_state:
+            if (section == "closed" or "state" in row) and row.get("state") != expected_state:
                 raise ReportError("GitHub returned an inconsistent PR state. Retry the report.")
-            url = row["html_url"]
-            if url in seen:
-                raise ReportError(
-                    f"A pull request appears as both {seen[url]} and {section}. Retry the report."
-                )
-            seen[url] = section
+            for key in pr_keys(row):
+                if key in seen:
+                    raise ReportError(
+                        f"A pull request appears as both {seen[key]} and {section}. "
+                        "Retry the report."
+                    )
+                seen[key] = section
             record = {
                 "repository": repo,
                 "number": row["number"],
                 "title": row["title"],
-                "url": url,
+                "url": row["html_url"],
                 "created_at": row["created_at"],
                 "merged_at": merged_at,
             }

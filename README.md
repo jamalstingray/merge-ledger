@@ -108,8 +108,10 @@ stops on the first failed request and leaves stdout empty.
 
 The command exits with status 1 and a diagnostic on stderr if a query fails,
 returns incomplete pages or exceeds GitHub's 1,000-result search limit. If a PR
-appears in two states across searches, the command also stops before printing a
-partial report. For a search that exceeds the limit, shorten the window or omit
+appears twice across pages or states, the command stops before printing a
+partial report. It checks both the URL and GitHub's issue ID so a repository
+rename cannot hide a duplicate when the ID is available.
+For a search that exceeds the limit, shorten the window or omit
 open PRs. A successful report with no matches exits with status 0. No reports
 are uploaded.
 
