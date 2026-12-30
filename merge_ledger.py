@@ -1,4 +1,4 @@
-"""Report merged and open pull requests outside a GitHub user's own repositories."""
+"""Report public pull requests outside a GitHub user's own repositories."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 from statistics import median
@@ -64,8 +64,18 @@ def github(query: str, page: int, *, use_gh: bool = False) -> dict:
     except urllib.error.HTTPError as error:
         if error.code == 422:
             raise ReportError("GitHub rejected the search. Check the login and dates.") from error
-        if error.code in (403, 429):
-            raise ReportError("GitHub denied the request. Retry later or use --gh.") from error
+        headers = error.headers or {}
+        if error.code == 429 or (
+            error.code == 403
+            and (
+                "rate limit" in str(error.reason).lower()
+                or headers.get("X-RateLimit-Remaining") == "0"
+                or "Retry-After" in headers
+            )
+        ):
+            raise ReportError("GitHub rate limit reached. Wait for the limit to reset.") from error
+        if error.code == 403:
+            raise ReportError("GitHub denied the search request.") from error
         raise
 
 
@@ -93,6 +103,18 @@ def search(query: str, fetch: Fetch) -> list[dict]:
     raise ReportError("Search pages overlapped or ended early. Retry the report.")
 
 
+def closure_time(row: dict, start: datetime, end: datetime) -> str:
+    """Verify the UTC timestamp before using it as a sort key and report date."""
+    stamp = row.get("closed_at")
+    try:
+        closed = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError) as error:
+        raise ReportError("GitHub returned an invalid closure date.") from error
+    if not start <= closed <= end:
+        raise ReportError("GitHub returned a closure outside the requested window.")
+    return utc(closed)
+
+
 def report(
     login: str,
     start: datetime,
@@ -101,47 +123,64 @@ def report(
     *,
     exclude: tuple[str, ...] = (),
     merged_only: bool = False,
+    include_closed: bool = False,
 ) -> dict:
     if start > end:
         raise ReportError("The start date must be in the past.")
+    if merged_only and include_closed:
+        raise ReportError("A merged-only report cannot include unmerged closures.")
     excluded = {name.lower() for name in (login, *exclude)}
     base = f"is:pr is:public author:{login}"
-    merged = search(f"{base} is:merged merged:{utc(start)}..{utc(end)}", fetch)
-    active = [] if merged_only else search(f"{base} is:open", fetch)
+    window = f"{utc(start)}..{utc(end)}"
+    seen = {}
 
-    def external(rows: list[dict], *, is_merged: bool) -> list[dict]:
+    def external(section: str, query: str, date_key: str) -> list[dict]:
         records = []
-        for row in rows:
+        expected_state = "open" if section == "open" else "closed"
+        for row in search(f"{base} {query}", fetch):
             repo = row["repository_url"].removeprefix("https://api.github.com/repos/")
             if repo.split("/")[0].lower() in excluded:
                 continue
             merged_at = row["pull_request"]["merged_at"]
-            if bool(merged_at) != is_merged:
+            if (section == "merged" and not merged_at) or (
+                section != "merged" and merged_at is not None
+            ):
                 raise ReportError("GitHub returned inconsistent merge data. Retry the report.")
-            records.append(
-                {
-                    "repository": repo,
-                    "number": row["number"],
-                    "title": row["title"],
-                    "url": row["html_url"],
-                    "created_at": row["created_at"],
-                    "merged_at": merged_at,
-                }
-            )
-        return sorted(records, key=lambda r: r["merged_at"] or r["created_at"], reverse=True)
+            if row.get("state", expected_state) != expected_state:
+                raise ReportError("GitHub returned an inconsistent PR state. Retry the report.")
+            url = row["html_url"]
+            if url in seen:
+                raise ReportError(
+                    f"A pull request appears as both {seen[url]} and {section}. Retry the report."
+                )
+            seen[url] = section
+            record = {
+                "repository": repo,
+                "number": row["number"],
+                "title": row["title"],
+                "url": url,
+                "created_at": row["created_at"],
+                "merged_at": merged_at,
+            }
+            if section == "closed":
+                record["closed_at"] = closure_time(row, start, end)
+            records.append(record)
+        return sorted(records, key=lambda r: r[date_key], reverse=True)
 
     result = {
         "login": login,
         "since": utc(start),
         "until": utc(end),
         "excluded_owners": sorted(excluded),
-        "merged": external(merged, is_merged=True),
+        "merged": external("merged", f"is:merged merged:{window}", "merged_at"),
     }
     if not merged_only:
-        result["open"] = external(active, is_merged=False)
-        merged_urls = {pr["url"] for pr in result["merged"]}
-        if any(pr["url"] in merged_urls for pr in result["open"]):
-            raise ReportError("A pull request appears as both merged and open. Retry the report.")
+        result["open"] = external("open", "is:open", "created_at")
+    if include_closed:
+        # GitHub's is:unmerged also matches open PRs.
+        result["closed_unmerged"] = external(
+            "closed", f"is:closed is:unmerged closed:{window}", "closed_at"
+        )
     return result
 
 
@@ -157,9 +196,10 @@ def summarize(data: dict) -> dict:
         durations[pr["repository"]].append((merged - opened).total_seconds())
     for pr in data.get("open", []):
         pending[pr["repository"]].append(pr)
+    closed = Counter(pr["repository"] for pr in data.get("closed_unmerged", []))
 
     rows = []
-    for name in sorted(durations.keys() | pending.keys()):
+    for name in sorted(durations.keys() | pending.keys() | closed.keys()):
         times = durations[name]
         row = {
             "repository": name,
@@ -175,10 +215,14 @@ def summarize(data: dict) -> dict:
                 oldest_open_at=oldest["created_at"] if oldest else None,
                 oldest_open_url=oldest["url"] if oldest else None,
             )
+        if "closed_unmerged" in data:
+            row["closed_unmerged"] = closed[name]
         rows.append(row)
     if "open" in data:
         rows.sort(key=lambda row: (row["oldest_open_at"] is None, row["oldest_open_at"]))
-    meta = {key: value for key, value in data.items() if key not in ("merged", "open")}
+    meta = {k: v for k, v in data.items() if k not in ("merged", "open", "closed_unmerged")}
+    if "closed_unmerged" in data:
+        meta["include_closed"] = True
     return {**meta, "include_open": "open" in data, "repositories": rows}
 
 
@@ -203,6 +247,8 @@ def summary_table(data: dict) -> list[str]:
     header = ["Repository", "Merged", "Median time to merge"]
     if data["include_open"]:
         header += ["Open", "Oldest open (UTC)"]
+    if data.get("include_closed"):
+        header.append("Closed without merging")
     table = [header, ["---"] * len(header)]
     for row in data["repositories"]:
         cells = [row["repository"], str(row["merged"]), duration(row["median_merge_seconds"])]
@@ -210,6 +256,8 @@ def summary_table(data: dict) -> list[str]:
             date_opened = row["oldest_open_at"]
             link = f"[{date_opened[:10]}]({row['oldest_open_url']})" if date_opened else "—"
             cells += [str(row["open"]), link]
+        if data.get("include_closed"):
+            cells.append(str(row["closed_unmerged"]))
         table.append(cells)
     return ["| " + " | ".join(cells) + " |" for cells in table]
 
@@ -221,10 +269,12 @@ def escape(title: str) -> str:
 
 
 def markdown(data: dict) -> str:
+    show_closed = "closed_unmerged" in data or data.get("include_closed")
+    window = "Merge and closure" if show_closed else "Merge"
     lines = [
         f"# Public pull requests by {data['login']}",
         "",
-        f"Merge window: {data['since']} to {data['until']}",
+        f"{window} window: {data['since']} to {data['until']}",
         "",
         "Excluded owners: " + ", ".join(data["excluded_owners"]),
         "",
@@ -237,16 +287,18 @@ def markdown(data: dict) -> str:
         f"## Merged ({len(merged)} across {len(repos)} "
         f"{'repository' if len(repos) == 1 else 'repositories'})",
     ]
-    for section in ("merged", "open"):
+    for section in ("merged", "open", "closed_unmerged"):
         if section not in data:
             continue
         if section == "open":
             lines += ["", f"## Still open ({len(data[section])}, all dates)"]
+        if section == "closed_unmerged":
+            lines += ["", f"## Closed without merging ({len(data[section])})"]
         lines.append("")
         if not data[section]:
             lines.append("None found.")
         for pr in data[section]:
-            day = (pr["merged_at"] or pr["created_at"])[:10]
+            day = (pr["merged_at"] or pr.get("closed_at") or pr["created_at"])[:10]
             ref = f"{pr['repository']}#{pr['number']}"
             lines.append(f"- {day} [{ref}]({pr['url']}) {escape(pr['title'])}")
     return "\n".join(lines)
@@ -259,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
         "--since",
         type=date.fromisoformat,
         metavar="YYYY-MM-DD",
-        help="include merges since midnight UTC (default: past 12 months)",
+        help="include merges and requested closures since midnight UTC (default: past 12 months)",
     )
     parser.add_argument(
         "--exclude-owner",
@@ -268,7 +320,13 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="omit an additional owner or organization (repeatable)",
     )
-    parser.add_argument("--merged-only", action="store_true", help="omit the open PR search")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--merged-only", action="store_true", help="omit the open PR search")
+    scope.add_argument(
+        "--include-closed",
+        action="store_true",
+        help="also report PRs closed without merging during the window",
+    )
     parser.add_argument(
         "--summary", action="store_true", help="show counts and median time to merge per repository"
     )
@@ -285,7 +343,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         data = report(
-            args.login, start, end, fetch, exclude=args.exclude_owner, merged_only=args.merged_only
+            args.login,
+            start,
+            end,
+            fetch,
+            exclude=args.exclude_owner,
+            merged_only=args.merged_only,
+            include_closed=args.include_closed,
         )
         if args.summary:
             data = summarize(data)

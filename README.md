@@ -1,17 +1,17 @@
 # Merge Ledger
 
 Turn a GitHub username into a linked record of public pull requests for a release
-retrospective, portfolio or maintainer report. Merged changes and open reviews get
-separate sections. Repositories under the author's own username are excluded.
+retrospective, portfolio or maintainer report. The default report separates merged
+changes from open reviews. Add `--include-closed` to see what closed without a merge.
+Repositories under the author's own username are excluded.
 
 ## Install and run
 
-Use Python 3.10 or later in a virtual environment. Install the
-[0.2.0 release](https://github.com/jamalstingray/merge-ledger/releases/tag/v0.2.0)
+Use Python 3.10 or later in a virtual environment. Run this from a checkout
 and replace `octocat` with the GitHub username you want to look up.
 
 ```sh
-python -m pip install https://github.com/jamalstingray/merge-ledger/releases/download/v0.2.0/merge_ledger-0.2.0-py3-none-any.whl
+python -m pip install .
 merge-ledger octocat
 merge-ledger octocat --summary
 merge-ledger octocat --since 2026-01-01 --exclude-owner my-org --merged-only
@@ -19,8 +19,9 @@ merge-ledger octocat --json > contributions.json
 ```
 
 The default public search needs no credentials or third-party packages.
-From a checkout, run `python merge_ledger.py octocat` directly or install
-the command with `python -m pip install .`.
+You can also run `python merge_ledger.py octocat` directly or install a wheel
+from [GitHub releases](https://github.com/jamalstingray/merge-ledger/releases).
+The optional closure report requires version 0.3.0 or later.
 
 ## Example output
 
@@ -62,6 +63,27 @@ Add `--merged-only` to omit the two open columns. With `--summary --json`, the
 `oldest_open_at` and `oldest_open_url`. Missing durations and dates are null.
 The summary uses the same queries as a detailed report.
 
+## Find work that closed without merging
+
+When a PR disappears from the open list, check how it ended.
+
+```sh
+merge-ledger octocat --since 2026-01-01 --include-closed
+merge-ledger octocat --include-closed --summary --json
+```
+
+`--include-closed` adds a search for PRs that are still closed and were never
+merged. The extra section is sorted by closure date, newest first. The same
+UTC window applies to merges and closures. A reopened PR appears only in the open
+list. GitHub search reports current state, so this cannot reconstruct earlier
+close and reopen events or explain why a maintainer closed a PR.
+
+Detailed JSON adds a `closed_unmerged` array with `closed_at` on each entry.
+The summary adds a `closed_unmerged` count per repository, including repositories
+with only closures. These PRs have no effect on median time to merge.
+Omit the flag for the original output and query count. The flag cannot be combined
+with `--merged-only`.
+
 ## What counts
 
 - The default window runs from the same UTC time one calendar year ago through
@@ -81,11 +103,15 @@ The summary uses the same queries as a detailed report.
 Only public pull requests on github.com are queried. Searches are read-only and
 can lag behind recent activity. For higher rate limits, pass `--gh` to use an
 existing GitHub CLI login. This mode also requests only public results.
+If GitHub rate-limits a search, wait for the limit to reset. Merge Ledger
+stops on the first failed request and leaves stdout empty.
 
 The command exits with status 1 and a diagnostic on stderr if a query fails,
-returns incomplete pages or exceeds GitHub's 1,000-result search limit. Shorten
-the window or omit open PRs if necessary. A successful report with no matches
-exits with status 0. No reports are uploaded.
+returns incomplete pages or exceeds GitHub's 1,000-result search limit. If a PR
+appears in two states across searches, the command also stops before printing a
+partial report. For a search that exceeds the limit, shorten the window or omit
+open PRs. A successful report with no matches exits with status 0. No reports
+are uploaded.
 
 ## Development
 
@@ -99,5 +125,5 @@ ruff format --check .
 Tests use synthetic search responses. Please include a minimal, anonymized
 example when reporting a counting discrepancy.
 
-MIT licensed. The initial implementation, documentation and tests were generated with
-OpenAI Codex.
+MIT licensed. OpenAI Codex generated the initial implementation, documentation
+and tests and added the optional closure report.
